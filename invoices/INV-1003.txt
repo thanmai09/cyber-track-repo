@@ -1,0 +1,6 @@
+Red Planet Shop - Invoice 1003
+Customer: Shop Admin
+
+Mission Patch Set            x1     12.00
+
+Total: 12.00

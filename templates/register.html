@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% block body %}
+<h1>Create an account</h1>
+<p id="msg" class="muted"></p>
+<form id="form">
+  <p><input name="username" placeholder="Username" required></p>
+  <p><input name="email" type="email" placeholder="Email" required></p>
+  <p><input name="name" placeholder="Full name"></p>
+  <p><input name="password" type="password" placeholder="Password" required></p>
+  <p><button>Sign up</button></p>
+</form>
+<script>
+document.getElementById('form').addEventListener('submit', async function (e) {
+  e.preventDefault();
+  const data = Object.fromEntries(new FormData(e.target).entries());
+  const res = await fetch('/api/register', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(data)
+  });
+  const out = await res.json();
+  document.getElementById('msg').textContent = res.ok ? 'Account created. You can log in now.' : (out.error || 'Something went wrong');
+});
+</script>
+{% endblock %}

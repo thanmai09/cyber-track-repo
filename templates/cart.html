@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+{% block body %}
+<h1>Your cart</h1>
+{% if items %}
+<table>
+  <tr><th>Item</th><th>Price</th><th>Qty</th></tr>
+  {% for i in items %}
+  <tr><td>{{ i['name'] }}</td><td>${{ '%.2f' % i['price'] }}</td><td>{{ i['qty'] }}</td></tr>
+  {% endfor %}
+</table>
+<p><b>Total: ${{ '%.2f' % total }}</b></p>
+<form method="post" action="{{ url_for('checkout') }}"><button>Place order</button></form>
+{% else %}
+<p>Your cart is empty.</p>
+{% endif %}
+{% endblock %}

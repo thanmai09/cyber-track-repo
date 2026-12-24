@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+{% block body %}
+<h1>Mailbox</h1>
+<p class="muted">Messages the shop has sent to you.</p>
+{% for m in emails %}
+  <div class="card" style="margin-bottom:10px">
+    <b>{{ m['subject'] }}</b>
+    <p>{{ m['body'] }}</p>
+  </div>
+{% else %}
+  <p>No messages.</p>
+{% endfor %}
+{% endblock %}

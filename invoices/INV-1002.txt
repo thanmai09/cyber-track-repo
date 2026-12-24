@@ -1,0 +1,6 @@
+Red Planet Shop - Invoice 1002
+Customer: Bob Martin
+
+Starship Model Kit           x1     89.00
+
+Total: 89.00

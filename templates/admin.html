@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+{% block body %}
+<h1>Admin</h1>
+<div class="grid">
+  <div class="card"><h3>{{ stats['users'] }}</h3><p class="muted">Users</p></div>
+  <div class="card"><h3>{{ stats['orders'] }}</h3><p class="muted">Orders</p></div>
+  <div class="card"><h3>{{ stats['products'] }}</h3><p class="muted">Products</p></div>
+</div>
+<p><a href="{{ url_for('admin_export') }}">Export users (CSV)</a></p>
+<p><a href="{{ url_for('import_image') }}">Import a product image</a></p>
+{% endblock %}

@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+{% block body %}
+<h1>Search</h1>
+<p class="muted">Results for: {{ q }}</p>
+{% if error %}<p class="error">{{ error }}</p>{% endif %}
+<div class="grid">
+{% for p in rows %}
+  <div class="card">
+    <h3><a href="{{ url_for('product', pid=p['id']) }}">{{ p['name'] }}</a></h3>
+    <p class="muted">{{ p['category'] }}</p>
+    <p>${{ p['price'] }}</p>
+  </div>
+{% else %}
+  {% if not error %}<p>No products found.</p>{% endif %}
+{% endfor %}
+</div>
+{% endblock %}

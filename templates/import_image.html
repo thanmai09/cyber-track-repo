@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+{% block body %}
+<h1>Import a product image</h1>
+<p class="muted">Enter the address of an image. We fetch it and show a preview.</p>
+{% if error %}<p class="error">{{ error }}</p>{% endif %}
+<form method="post">
+  <p><input name="url" placeholder="https://example.com/image.png" style="width:100%"></p>
+  <p><button>Fetch preview</button></p>
+</form>
+{% if preview %}
+<h3>Preview</h3>
+<pre style="white-space:pre-wrap">{{ preview }}</pre>
+{% endif %}
+{% endblock %}

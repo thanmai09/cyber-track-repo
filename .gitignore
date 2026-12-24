@@ -1,0 +1,7 @@
+﻿data/
+backup/
+build/
+dist/
+__pycache__/
+*.pyc
+*.db
