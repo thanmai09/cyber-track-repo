@@ -1,18 +1,25 @@
-import base64
 import csv
 import hashlib
+import hmac
+import ipaddress
 import io
 import os
+import re
+import secrets
+import socket
 import sqlite3
 import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
 import urllib.request
 from functools import wraps
-
-import sys
 
 from flask import (Flask, Response, abort, g, jsonify, redirect,
                    render_template, request, send_file,
                    send_from_directory, session, url_for)
+from werkzeug.security import check_password_hash, generate_password_hash
 
 # PyInstaller bundle detection
 if getattr(sys, 'frozen', False):
@@ -27,8 +34,27 @@ DB_PATH = os.path.join(DATA_DIR, "shop.db")
 INVOICE_DIR = os.path.join(BASE, "invoices")
 BACKUP_DIR = os.path.join(BASE, "backup")
 
+MAX_CART_QTY = 100
+RESET_TOKEN_TTL_SECONDS = 900
+INVOICE_NAME_RE = re.compile(r"^INV-(\d+)\.txt$")
+
+
+def _load_secret_key():
+    env_key = os.environ.get("SECRET_KEY", "").strip()
+    if env_key:
+        return env_key
+    env_mode = (os.environ.get("APP_ENV") or os.environ.get("FLASK_ENV") or "development").lower()
+    if env_mode == "production":
+        raise RuntimeError("SECRET_KEY environment variable must be set in production")
+    return secrets.token_hex(32)
+
+
 app = Flask(__name__, template_folder=os.path.join(BUNDLE_DIR, 'templates'))
-app.secret_key = "redplanet"
+app.secret_key = _load_secret_key()
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+)
 
 
 # ---------------------------------------------------------------- database
@@ -47,8 +73,25 @@ def close_db(exc):
         db.close()
 
 
-def md5(text):
-    return hashlib.md5(text.encode()).hexdigest()
+def hash_password(text):
+    return generate_password_hash(text)
+
+
+def verify_and_upgrade_password(db, user, password):
+    stored = user["password"] or ""
+    if stored.startswith(("pbkdf2:", "scrypt:")) or "$" in stored:
+        return check_password_hash(stored, password)
+    # Transparent upgrade for legacy unsalted MD5 hashes in existing dev fixtures
+    if len(stored) == 32 and all(c in "0123456789abcdef" for c in stored.lower()):
+        legacy_digest = hashlib.md5(password.encode(), usedforsecurity=False).hexdigest()
+        if hmac.compare_digest(stored.lower(), legacy_digest):
+            db.execute(
+                "UPDATE users SET password=? WHERE id=?",
+                (hash_password(password), user["id"]),
+            )
+            db.commit()
+            return True
+    return False
 
 
 SCHEMA = """
@@ -61,7 +104,8 @@ CREATE TABLE users (
     role TEXT NOT NULL DEFAULT 'customer',
     address TEXT,
     phone TEXT,
-    store_credit REAL NOT NULL DEFAULT 0
+    store_credit REAL NOT NULL DEFAULT 0,
+    session_version INTEGER NOT NULL DEFAULT 1
 );
 CREATE TABLE products (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -97,6 +141,13 @@ CREATE TABLE emails (
     user_id INTEGER NOT NULL,
     subject TEXT NOT NULL,
     body TEXT NOT NULL
+);
+CREATE TABLE password_resets (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    token_hash TEXT UNIQUE NOT NULL,
+    expires_at INTEGER NOT NULL,
+    used INTEGER NOT NULL DEFAULT 0
 );
 """
 
@@ -141,7 +192,7 @@ def init_db():
         db.execute(
             "INSERT INTO users (username, email, name, password, role, address, phone)"
             " VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (username, email, name, md5(password), role, address, phone))
+            (username, email, name, hash_password(password), role, address, phone))
     db.executemany(
         "INSERT INTO products (name, price, category, description) VALUES (?, ?, ?, ?)",
         PRODUCTS)
@@ -192,48 +243,143 @@ init_db()
 
 def current_user():
     uid = session.get("uid")
-    if not uid:
+    sv = session.get("sv")
+    if not uid or sv is None:
         return None
-    return get_db().execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+    user = get_db().execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+    if user is None or user["session_version"] != sv:
+        session.clear()
+        return None
+    return user
 
 
 @app.context_processor
 def inject_user():
-    return {"me": current_user(), "role": session.get("role")}
+    user = current_user()
+    return {"me": user, "role": user["role"] if user else None}
 
 
 def login_required(view):
     @wraps(view)
     def wrapper(*args, **kwargs):
-        if not session.get("uid"):
+        if current_user() is None:
             return redirect(url_for("login", next=request.path))
         return view(*args, **kwargs)
     return wrapper
 
 
+def admin_required(view):
+    @wraps(view)
+    def wrapper(*args, **kwargs):
+        user = current_user()
+        if user is None:
+            return redirect(url_for("login", next=request.path))
+        if user["role"] != "admin" or session.get("role") != "admin":
+            abort(403)
+        return view(*args, **kwargs)
+    return wrapper
+
+
+def is_safe_redirect_url(target):
+    if not target or not isinstance(target, str):
+        return False
+    if "\\" in target or any(ord(ch) < 32 for ch in target):
+        return False
+    if not target.startswith("/") or target.startswith("//"):
+        return False
+    parsed = urllib.parse.urlsplit(target)
+    return (
+        not parsed.scheme
+        and not parsed.netloc
+        and parsed.path.startswith("/")
+        and not parsed.path.startswith("//")
+    )
+
+
+def _is_disallowed_ip(ip_obj):
+    if (
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+        or not ip_obj.is_global
+    ):
+        return True
+    mapped = getattr(ip_obj, "ipv4_mapped", None)
+    if mapped is not None:
+        return _is_disallowed_ip(mapped)
+    return False
+
+
+def validate_external_url(raw_url):
+    if not raw_url or not isinstance(raw_url, str):
+        raise ValueError("URL is required")
+    cleaned = raw_url.strip()
+    parsed = urllib.parse.urlsplit(cleaned)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError("Only http and https URLs are allowed")
+    if parsed.username or parsed.password:
+        raise ValueError("Embedded credentials are not allowed in URLs")
+    hostname = parsed.hostname
+    if not hostname:
+        raise ValueError("Invalid hostname")
+    lower_host = hostname.lower().rstrip(".")
+    if lower_host == "localhost" or lower_host.endswith((".localhost", ".local", ".internal")):
+        raise ValueError("Internal hostnames are not allowed")
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        addr_info = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise ValueError("Could not resolve hostname") from exc
+    if not addr_info:
+        raise ValueError("Could not resolve hostname")
+    for _, _, _, _, sockaddr in addr_info:
+        ip_str = sockaddr[0].split("%", 1)[0]
+        ip_obj = ipaddress.ip_address(ip_str)
+        if _is_disallowed_ip(ip_obj):
+            raise ValueError("Access to private or local network addresses is forbidden")
+    return cleaned
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(
+            newurl, code, "Redirects are disabled", headers, fp
+        )
+
+
 # --------------------------------------------------------------------- shop
 
-SORTS = {"name": "name", "price": "price", "newest": "id DESC"}
+SORT_QUERIES = {
+    "name": "SELECT id, name, price, category FROM products ORDER BY name ASC",
+    "price": "SELECT id, name, price, category FROM products ORDER BY price ASC",
+    "newest": "SELECT id, name, price, category FROM products ORDER BY id DESC",
+    "default": "SELECT id, name, price, category FROM products ORDER BY id ASC",
+}
 
 
 @app.route("/")
 def index():
-    order = SORTS.get(request.args.get("sort"), "id")
-    rows = get_db().execute(
-        f"SELECT id, name, price, category FROM products ORDER BY {order}").fetchall()
+    sql = SORT_QUERIES.get(request.args.get("sort"), SORT_QUERIES["default"])
+    rows = get_db().execute(sql).fetchall()
     return render_template("index.html", products=rows)
 
 
 @app.route("/search")
 def search():
     q = request.args.get("q", "")
-    sql = ("SELECT id, name, price, category FROM products WHERE name LIKE '%"
-           + q + "%'")
+    escaped = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    pattern = f"%{escaped}%"
     try:
-        rows = get_db().execute(sql).fetchall()
-    except sqlite3.Error as e:
+        rows = get_db().execute(
+            "SELECT id, name, price, category FROM products WHERE name LIKE ? ESCAPE '\\'",
+            (pattern,),
+        ).fetchall()
+    except sqlite3.Error:
         return render_template("search.html", q=q, rows=[],
-                               error="Search failed: %s" % e), 500
+                               error="Search failed. Please try again."), 500
     return render_template("search.html", q=q, rows=rows, error=None)
 
 
@@ -264,14 +410,20 @@ def add_review(pid):
 def login():
     error = None
     if request.method == "POST":
-        user = get_db().execute(
-            "SELECT * FROM users WHERE username=? AND password=?",
-            (request.form.get("username", ""), md5(request.form.get("password", "")))
+        db = get_db()
+        user = db.execute(
+            "SELECT * FROM users WHERE username=?",
+            (request.form.get("username", ""),),
         ).fetchone()
-        if user:
+        if user and verify_and_upgrade_password(db, user, request.form.get("password", "")):
+            session.clear()
             session["uid"] = user["id"]
             session["role"] = user["role"]
-            return redirect(request.args.get("next") or url_for("index"))
+            session["sv"] = user["session_version"]
+            next_url = request.args.get("next", "")
+            if not is_safe_redirect_url(next_url):
+                next_url = url_for("index")
+            return redirect(next_url)
         error = "Wrong username or password."
     return render_template("login.html", error=error)
 
@@ -289,35 +441,57 @@ def register():
 
 @app.route("/api/register", methods=["POST"])
 def api_register():
-    data = request.get_json(force=True, silent=True) or {}
-    allowed = ["username", "email", "name", "password", "role", "address", "phone"]
-    record = {k: data[k] for k in allowed if k in data}
-    for needed in ("username", "email", "password"):
-        if not record.get(needed):
-            return jsonify(error="%s is required" % needed), 400
-    record["password"] = md5(record["password"])
-    columns = ", ".join(record.keys())
-    marks = ", ".join("?" for _ in record)
+    data = request.get_json(force=True, silent=True)
+    if not isinstance(data, dict):
+        return jsonify(error="Invalid JSON payload"), 400
+    username = data.get("username")
+    email = data.get("email")
+    password = data.get("password")
+    name = data.get("name")
+    address = data.get("address")
+    phone = data.get("phone")
+    for field_name, val in (("username", username), ("email", email), ("password", password)):
+        if not isinstance(val, str) or not val.strip():
+            return jsonify(error="%s is required" % field_name), 400
+    for opt_name, opt_val in (("name", name), ("address", address), ("phone", phone)):
+        if opt_val is not None and not isinstance(opt_val, str):
+            return jsonify(error="%s must be a string" % opt_name), 400
+    username = username.strip()
+    email = email.strip()
     db = get_db()
     try:
-        db.execute("INSERT INTO users (%s) VALUES (%s)" % (columns, marks),
-                   list(record.values()))
+        db.execute(
+            "INSERT INTO users (username, email, name, password, role, address, phone)"
+            " VALUES (?, ?, ?, ?, 'customer', ?, ?)",
+            (username, email, name, hash_password(password), address, phone),
+        )
         db.commit()
     except sqlite3.IntegrityError:
         return jsonify(error="That username or email is already used"), 409
-    return jsonify(status="created", username=record["username"]), 201
+    return jsonify(status="created", username=username), 201
 
 
 @app.route("/reset", methods=["GET", "POST"])
 def reset():
     sent = False
     if request.method == "POST":
-        email = request.form.get("email", "")
+        email = request.form.get("email", "").strip()
         db = get_db()
         user = db.execute("SELECT * FROM users WHERE email=?", (email,)).fetchone()
         if user:
-            token = base64.urlsafe_b64encode(email.encode()).decode()
-            link = url_for("reset_confirm", token=token)
+            raw_token = secrets.token_urlsafe(32)
+            token_hash = hashlib.sha256(raw_token.encode()).hexdigest()
+            expires_at = int(time.time()) + RESET_TOKEN_TTL_SECONDS
+            db.execute(
+                "UPDATE password_resets SET used = 1 WHERE user_id = ? AND used = 0",
+                (user["id"],),
+            )
+            db.execute(
+                "INSERT INTO password_resets (user_id, token_hash, expires_at, used)"
+                " VALUES (?, ?, ?, 0)",
+                (user["id"], token_hash, expires_at),
+            )
+            link = url_for("reset_confirm", token=raw_token)
             db.execute("INSERT INTO emails (user_id, subject, body) VALUES (?, ?, ?)",
                        (user["id"], "Reset your password",
                         "Use this link to choose a new password: " + link))
@@ -329,18 +503,36 @@ def reset():
 @app.route("/reset/confirm", methods=["GET", "POST"])
 def reset_confirm():
     token = request.values.get("token", "")
-    try:
-        email = base64.urlsafe_b64decode(token.encode()).decode()
-    except Exception:
+    if not token:
         abort(400)
+    token_hash = hashlib.sha256(token.encode()).hexdigest()
+    now = int(time.time())
     db = get_db()
-    user = db.execute("SELECT * FROM users WHERE email=?", (email,)).fetchone()
-    if user is None:
-        abort(404)
+    reset_row = db.execute(
+        "SELECT * FROM password_resets WHERE token_hash=? AND used=0 AND expires_at>?",
+        (token_hash, now),
+    ).fetchone()
+    if reset_row is None:
+        abort(400)
     if request.method == "POST":
-        db.execute("UPDATE users SET password=? WHERE id=?",
-                   (md5(request.form.get("password", "")), user["id"]))
+        new_password = request.form.get("password", "")
+        if not new_password:
+            abort(400)
+        if not db.in_transaction:
+            db.execute("BEGIN IMMEDIATE")
+        cur = db.execute(
+            "UPDATE password_resets SET used=1 WHERE id=? AND used=0 AND expires_at>?",
+            (reset_row["id"], now),
+        )
+        if cur.rowcount != 1:
+            db.rollback()
+            abort(400)
+        db.execute(
+            "UPDATE users SET password=?, session_version=session_version+1 WHERE id=?",
+            (hash_password(new_password), reset_row["user_id"]),
+        )
         db.commit()
+        session.clear()
         return redirect(url_for("login"))
     return render_template("reset_confirm.html", token=token)
 
@@ -369,9 +561,17 @@ def cart():
 @app.route("/cart/add", methods=["POST"])
 @login_required
 def cart_add():
-    pid = int(request.form["product_id"])
-    qty = int(request.form.get("qty", "1"))
+    try:
+        pid = int(request.form["product_id"])
+        qty = int(request.form.get("qty", "1"))
+    except (KeyError, TypeError, ValueError):
+        abort(400)
+    if pid < 1 or qty < 1 or qty > MAX_CART_QTY:
+        abort(400)
     db = get_db()
+    prod = db.execute("SELECT id FROM products WHERE id=?", (pid,)).fetchone()
+    if prod is None:
+        abort(404)
     db.execute("INSERT INTO cart (user_id, product_id, qty) VALUES (?, ?, ?)",
                (session["uid"], pid, qty))
     db.commit()
@@ -383,20 +583,31 @@ def cart_add():
 def checkout():
     db = get_db()
     uid = session["uid"]
+    if not db.in_transaction:
+        db.execute("BEGIN IMMEDIATE")
     items = db.execute(
         "SELECT p.id, p.price, c.qty FROM cart c"
         " JOIN products p ON p.id=c.product_id WHERE c.user_id=?", (uid,)).fetchall()
     if not items:
+        db.rollback()
         return redirect(url_for("cart"))
-    total = sum(i["price"] * i["qty"] for i in items)
-    credit = db.execute("SELECT store_credit FROM users WHERE id=?", (uid,)).fetchone()[0]
+    for item in items:
+        if item["qty"] < 1 or item["qty"] > MAX_CART_QTY or item["price"] < 0:
+            db.rollback()
+            abort(400)
+    total = round(sum(i["price"] * i["qty"] for i in items), 2)
+    if total < 0:
+        db.rollback()
+        abort(400)
+    user_row = db.execute("SELECT store_credit FROM users WHERE id=?", (uid,)).fetchone()
+    if user_row is None:
+        db.rollback()
+        abort(403)
+    credit = round(user_row[0], 2)
     if total > 0 and credit > 0:
-        used = min(credit, total)
-        total -= used
-        credit -= used
-    elif total < 0:
-        credit += -total
-        total = 0
+        used = round(min(credit, total), 2)
+        total = round(total - used, 2)
+        credit = round(credit - used, 2)
     cur = db.execute("INSERT INTO orders (user_id, total, status) VALUES (?, ?, 'paid')",
                      (uid, total))
     oid = cur.lastrowid
@@ -426,6 +637,8 @@ def order(oid):
                    " JOIN users u ON u.id=o.user_id WHERE o.id=?", (oid,)).fetchone()
     if o is None:
         abort(404)
+    if o["user_id"] != session["uid"] and session.get("role") != "admin":
+        abort(403)
     lines = db.execute(
         "SELECT p.name, p.price, i.qty FROM order_items i"
         " JOIN products p ON p.id=i.product_id WHERE i.order_id=?", (oid,)).fetchall()
@@ -437,11 +650,23 @@ def order(oid):
 def refund(oid):
     db = get_db()
     o = db.execute("SELECT * FROM orders WHERE id=?", (oid,)).fetchone()
-    if o is None or o["user_id"] != session["uid"]:
+    if o is None:
+        abort(404)
+    if o["user_id"] != session["uid"]:
         abort(403)
-    db.execute("UPDATE users SET store_credit = store_credit + ? WHERE id=?",
-               (o["total"], session["uid"]))
-    db.execute("UPDATE orders SET status='refunded' WHERE id=?", (oid,))
+    if not db.in_transaction:
+        db.execute("BEGIN IMMEDIATE")
+    cur = db.execute(
+        "UPDATE orders SET status='refunded' WHERE id=? AND user_id=? AND status='paid'",
+        (oid, session["uid"]),
+    )
+    if cur.rowcount != 1:
+        db.rollback()
+        abort(409)
+    db.execute(
+        "UPDATE users SET store_credit = ROUND(store_credit + ?, 2) WHERE id=?",
+        (o["total"], session["uid"]),
+    )
     db.commit()
     return redirect(url_for("account"))
 
@@ -450,10 +675,26 @@ def refund(oid):
 @login_required
 def invoice():
     name = request.args.get("file", "")
-    path = os.path.join(INVOICE_DIR, name)
-    if not os.path.isfile(path):
+    if "\x00" in name:
         abort(404)
-    return send_file(path)
+    match = INVOICE_NAME_RE.fullmatch(name)
+    if not match:
+        abort(404)
+    oid = int(match.group(1))
+    order_row = get_db().execute(
+        "SELECT user_id FROM orders WHERE id=?", (oid,)
+    ).fetchone()
+    if order_row is None:
+        abort(404)
+    if order_row["user_id"] != session["uid"] and session.get("role") != "admin":
+        abort(403)
+    base_dir = os.path.realpath(INVOICE_DIR)
+    target_path = os.path.realpath(os.path.join(base_dir, name))
+    if os.path.commonpath([base_dir, target_path]) != base_dir:
+        abort(404)
+    if not os.path.isfile(target_path):
+        abort(404)
+    return send_file(target_path)
 
 
 # ------------------------------------------------------------------ account
@@ -467,19 +708,32 @@ def account():
 @app.route("/api/users/<int:uid>")
 @login_required
 def api_user(uid):
-    row = get_db().execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+    if uid != session["uid"] and session.get("role") != "admin":
+        abort(403)
+    row = get_db().execute(
+        "SELECT id, username, email, name, role, address, phone, store_credit"
+        " FROM users WHERE id=?",
+        (uid,),
+    ).fetchone()
     if row is None:
         abort(404)
-    return jsonify(dict(row))
+    return jsonify({
+        "id": row["id"],
+        "username": row["username"],
+        "email": row["email"],
+        "name": row["name"],
+        "role": row["role"],
+        "address": row["address"],
+        "phone": row["phone"],
+        "store_credit": row["store_credit"],
+    })
 
 
 # -------------------------------------------------------------------- admin
 
 @app.route("/admin")
-@login_required
+@admin_required
 def admin():
-    if session.get("role") != "admin":
-        abort(403)
     db = get_db()
     stats = {
         "users": db.execute("SELECT COUNT(*) FROM users").fetchone()[0],
@@ -490,38 +744,40 @@ def admin():
 
 
 @app.route("/admin/export")
+@admin_required
 def admin_export():
     buf = io.StringIO()
     writer = csv.writer(buf)
-    writer.writerow(["id", "username", "email", "name", "password", "role"])
+    writer.writerow(["id", "username", "email", "name", "role"])
     for u in get_db().execute(
-            "SELECT id, username, email, name, password, role FROM users"):
+            "SELECT id, username, email, name, role FROM users ORDER BY id"):
         writer.writerow(list(u))
-    return Response(buf.getvalue(), mimetype="text/csv")
+    return Response(
+        buf.getvalue(),
+        mimetype="text/csv",
+        headers={"Content-Disposition": "attachment; filename=users.csv"},
+    )
 
 
 @app.route("/admin/import-image", methods=["GET", "POST"])
-@login_required
+@admin_required
 def import_image():
-    if session.get("role") != "admin":
-        abort(403)
     preview = None
     error = None
     if request.method == "POST":
-        url = request.form.get("url", "")
+        raw_url = request.form.get("url", "")
         try:
-            with urllib.request.urlopen(url, timeout=5) as resp:
+            safe_url = validate_external_url(raw_url)
+            opener = urllib.request.build_opener(_NoRedirectHandler())
+            req = urllib.request.Request(
+                safe_url,
+                headers={"User-Agent": "RedPlanetShop-ImageImport/1.0"},
+            )
+            with opener.open(req, timeout=5) as resp:
                 preview = resp.read(2000).decode("utf-8", "replace")
         except Exception as e:
             error = "Could not fetch that address: %s" % e
     return render_template("import_image.html", preview=preview, error=error)
-
-
-@app.route("/internal/metadata")
-def internal_metadata():
-    if request.remote_addr != "127.0.0.1":
-        abort(403)
-    return jsonify(service="inventory-sync", api_key="RP-INT-7c1f9e24b0")
 
 
 # --------------------------------------------------------------- misc routes
@@ -543,4 +799,6 @@ def backup(name):
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5000)
+    host = os.environ.get("HOST", "127.0.0.1")
+    port = int(os.environ.get("PORT", "5000"))
+    app.run(host=host, port=port)
