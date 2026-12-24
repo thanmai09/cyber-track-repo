@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+{% block body %}
+<h1>Your orders</h1>
+<table>
+  <tr><th>Order</th><th>Total</th><th>Status</th><th></th></tr>
+  {% for o in orders %}
+  <tr>
+    <td><a href="{{ url_for('order', oid=o['id']) }}">#{{ o['id'] }}</a></td>
+    <td>${{ '%.2f' % o['total'] }}</td>
+    <td>{{ o['status'] }}</td>
+    <td><a href="{{ url_for('invoice', file='INV-%d.txt' % o['id']) }}">Invoice</a></td>
+  </tr>
+  {% else %}
+  <tr><td colspan="4">No orders yet.</td></tr>
+  {% endfor %}
+</table>
+{% endblock %}

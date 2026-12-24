@@ -1,0 +1,7 @@
+Red Planet Shop - Invoice 1001
+Customer: Alice Chen
+
+Olympus Mons Poster          x1     19.90
+Rover Plush Toy              x1     24.50
+
+Total: 43.90

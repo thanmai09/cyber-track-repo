@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+{% block body %}
+<h1>Your account</h1>
+<div class="card">
+  <p><b>{{ me['name'] }}</b> ({{ me['username'] }})</p>
+  <p>{{ me['email'] }}</p>
+  <p>{{ me['address'] }}</p>
+  <p>Phone: {{ me['phone'] }}</p>
+  <p>Store credit: <b>${{ '%.2f' % me['store_credit'] }}</b></p>
+</div>
+{% endblock %}

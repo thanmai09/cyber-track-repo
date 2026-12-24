@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Red Planet Shop</title>
+<style>
+  body{margin:0;font-family:system-ui,Arial,sans-serif;background:#12151c;color:#ece8e1}
+  header{background:#0c0e13;border-bottom:1px solid #262b36;padding:14px 28px;display:flex;gap:20px;align-items:center;flex-wrap:wrap}
+  header a{color:#ece8e1;text-decoration:none}
+  header .brand{font-weight:700;color:#e8643c;font-size:20px}
+  header form{margin-left:auto;display:flex;gap:6px}
+  main{max-width:960px;margin:28px auto;padding:0 20px}
+  a{color:#e8643c}
+  input,textarea,button{font:inherit;padding:8px 10px;border-radius:8px;border:1px solid #3a4050;background:#151922;color:#ece8e1}
+  button{background:#e8643c;border-color:#e8643c;color:#0c0e13;font-weight:700;cursor:pointer}
+  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:16px}
+  .card{background:#151922;border:1px solid #262b36;border-radius:14px;padding:16px}
+  .muted{color:#a3a7b0}
+  table{width:100%;border-collapse:collapse}
+  td,th{text-align:left;padding:8px;border-bottom:1px solid #262b36}
+  .error{color:#ff8a6b}
+</style>
+</head>
+<body>
+<header>
+  <a class="brand" href="{{ url_for('index') }}">Red Planet Shop</a>
+  <a href="{{ url_for('index') }}">Shop</a>
+  <a href="{{ url_for('cart') }}">Cart</a>
+  <a href="{{ url_for('orders') }}">Orders</a>
+  <a href="{{ url_for('account') }}">Account</a>
+  <a href="{{ url_for('mailbox') }}">Mailbox</a>
+  {% if role == 'admin' %}<a href="{{ url_for('admin') }}">Admin</a>{% endif %}
+  {% if me %}<a href="{{ url_for('logout') }}">Log out ({{ me['username'] }})</a>{% else %}<a href="{{ url_for('login') }}">Log in</a>{% endif %}
+  <form action="{{ url_for('search') }}" method="get">
+    <input name="q" placeholder="Search products">
+    <button>Search</button>
+  </form>
+</header>
+<main>
+{% block body %}{% endblock %}
+</main>
+</body>
+</html>

@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+{% block body %}
+<h1>{{ p['name'] }}</h1>
+<p>{{ p['description']|safe }}</p>
+<p><b>${{ '%.2f' % p['price'] }}</b></p>
+<form method="post" action="{{ url_for('cart_add') }}">
+  <input type="hidden" name="product_id" value="{{ p['id'] }}">
+  <input type="number" name="qty" value="1" min="1" style="width:80px">
+  <button>Add to cart</button>
+</form>
+
+<h2>Reviews</h2>
+{% for r in reviews %}
+  <div class="card" style="margin-bottom:10px">
+    <b>{{ r['author'] }}</b>
+    <div>{{ r['body']|safe }}</div>
+  </div>
+{% else %}
+  <p class="muted">No reviews yet.</p>
+{% endfor %}
+
+<h3>Write a review</h3>
+<form method="post" action="{{ url_for('add_review', pid=p['id']) }}">
+  <textarea name="body" rows="3" style="width:100%"></textarea>
+  <p><button>Post review</button></p>
+</form>
+{% endblock %}

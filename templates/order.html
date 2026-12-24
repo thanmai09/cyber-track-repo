@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+{% block body %}
+<h1>Order #{{ o['id'] }}</h1>
+<p class="muted">{{ o['customer'] }} · {{ o['address'] }}</p>
+<table>
+  <tr><th>Item</th><th>Price</th><th>Qty</th></tr>
+  {% for l in lines %}
+  <tr><td>{{ l['name'] }}</td><td>${{ '%.2f' % l['price'] }}</td><td>{{ l['qty'] }}</td></tr>
+  {% endfor %}
+</table>
+<p><b>Total paid: ${{ '%.2f' % o['total'] }}</b> · Status: {{ o['status'] }}</p>
+<form method="post" action="{{ url_for('refund', oid=o['id']) }}"><button>Request a refund</button></form>
+{% endblock %}

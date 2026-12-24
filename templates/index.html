@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+{% block body %}
+<h1>Mars merchandise</h1>
+<p class="muted">Sort by: <a href="?sort=name">name</a> · <a href="?sort=price">price</a> · <a href="?sort=newest">newest</a></p>
+<div class="grid">
+{% for p in products %}
+  <div class="card">
+    <h3><a href="{{ url_for('product', pid=p['id']) }}">{{ p['name'] }}</a></h3>
+    <p class="muted">{{ p['category'] }}</p>
+    <p>${{ '%.2f' % p['price'] }}</p>
+  </div>
+{% endfor %}
+</div>
+{% endblock %}

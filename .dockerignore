@@ -1,0 +1,5 @@
+data/
+invoices/
+backup/
+__pycache__/
+*.pyc
